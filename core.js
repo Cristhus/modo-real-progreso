@@ -631,6 +631,11 @@
   }
 
   // ---------- Respaldo JSON y Sincronización entre espacios ----------
+  // Orden elegido para una semana: { week: 'AAAA-MM-DD' (lunes), ids: [dayId…] } o null
+  function validOrder(o) {
+    return o && typeof o === 'object' && /^\d{4}-\d{2}-\d{2}$/.test(o.week) && Array.isArray(o.ids)
+      ? { week: o.week, ids: o.ids.filter(id => typeof id === 'string') } : null;
+  }
   function buildBackup(state) {
     return JSON.stringify({
       app: 'modo-real-progreso', format: 2, exportedAt: new Date().toISOString(),
@@ -641,6 +646,7 @@
       custom: (state && state.custom) || {},
       primary: (state && state.settings && state.settings.primary) || {},
       off: (state && state.settings && state.settings.off) || [],
+      order: (state && state.settings && state.settings.order) || null,
       settingsUpdatedAt: (state && state.settings && state.settings.updatedAt) || 0,
     }, null, 1);
   }
@@ -657,6 +663,7 @@
       custom: (o.custom && typeof o.custom === 'object') ? o.custom : {},
       primary: (o.primary && typeof o.primary === 'object') ? o.primary : ((o.settings && o.settings.primary) || {}),
       off: Array.isArray(o.off) ? o.off : ((o.settings && Array.isArray(o.settings.off)) ? o.settings.off : []),
+      order: validOrder(o.order || (o.settings && o.settings.order)),
       settingsUpdatedAt: Number(o.settingsUpdatedAt || (o.settings && o.settings.updatedAt)) || 0,
     };
   }
@@ -676,6 +683,18 @@
   function sessionStamp(s) { return Number(s && (s.updatedAt || s.finishedAt)) || 0; }
   function sessionSetsCount(s) {
     return ((s && s.entries) || []).reduce((n, e) => n + ((e && Array.isArray(e.sets)) ? e.sets.length : 0), 0);
+  }
+  // Algo escrito (peso o reps) o marcado: no es un borrador vacío aunque todavía no cuente como serie
+  function draftHasInput(d) {
+    if (!d || !d.slots || typeof d.slots !== 'object') return false;
+    for (const slotId of Object.keys(d.slots)) {
+      const byEx = (d.slots[slotId] && d.slots[slotId].byEx) || {};
+      for (const exId of Object.keys(byEx)) {
+        const rows = byEx[exId];
+        if (Array.isArray(rows) && rows.some(r => r && (r.done || String(r.w == null ? '' : r.w) !== '' || String(r.r == null ? '' : r.r) !== ''))) return true;
+      }
+    }
+    return false;
   }
   function draftHasWork(d) {
     if (!d || !d.slots || typeof d.slots !== 'object') return false;
@@ -710,8 +729,8 @@
     return fb > fa ? b : a;
   }
   function mergeDraft(da, db) {
-    const wa = !!(da && (draftHasWork(da) || da.reopened));
-    const wb = !!(db && (draftHasWork(db) || db.reopened));
+    const wa = !!(da && (draftHasInput(da) || da.reopened));
+    const wb = !!(db && (draftHasInput(db) || db.reopened));
     if (!wa && !wb) return null;
     if (wa && !wb) return JSON.parse(JSON.stringify(da));
     if (!wa && wb) return JSON.parse(JSON.stringify(db));
@@ -822,7 +841,7 @@
     const drafts = {};
     for (const dayId of new Set([...Object.keys(lDrafts), ...Object.keys(rDrafts)])) {
       const md = mergeDraft(lDrafts[dayId], rDrafts[dayId]);
-      if (!md || !md.date || (!draftHasWork(md) && !md.reopened)) continue;
+      if (!md || !md.date || (!draftHasInput(md) && !md.reopened)) continue;
       const tDate = md.targetDate || md.date;
       const doneS = sessById.get(tDate + '_' + dayId)
         || sessions.find(s => s && s.dayId === dayId && weekStart(s.date) === weekStart(tDate));
@@ -845,15 +864,18 @@
       ? [...new Set(rSetStamp > lSetStamp ? rOff : lOff)]
       : [...new Set([...lOff, ...rOff])];
     const settingsUpdatedAt = Math.max(lSetStamp, rSetStamp);
+    const lOrder = validOrder(L.order !== undefined ? L.order : lSet.order);
+    const rOrder = validOrder(R.order !== undefined ? R.order : rSet.order);
+    const order = rSetStamp > lSetStamp ? rOrder : (lSetStamp > rSetStamp ? lOrder : (lOrder || rOrder));
 
-    const snap = (sess, del, drf, cst, pri, ofList) => canon({
-      s: sortSessions(sess), d: del, f: drf, c: cst, p: pri, o: [...new Set(ofList)].sort(),
+    const snap = (sess, del, drf, cst, pri, ofList, ord) => canon({
+      s: sortSessions(sess), d: del, f: drf, c: cst, p: pri, o: [...new Set(ofList)].sort(), w: ord || null,
     });
-    const mergedSnap = snap(sessions, deleted, drafts, custom, primary, off);
-    const localSnap = snap(lSessions, lDel, lDrafts, L.custom || {}, lPrimary, lOff);
-    const remoteSnap = snap(rSessions, rDel, rDrafts, R.custom || {}, rPrimary, rOff);
+    const mergedSnap = snap(sessions, deleted, drafts, custom, primary, off, order);
+    const localSnap = snap(lSessions, lDel, lDrafts, L.custom || {}, lPrimary, lOff, lOrder);
+    const remoteSnap = snap(rSessions, rDel, rDrafts, R.custom || {}, rPrimary, rOff, rOrder);
 
-    const settings = Object.assign({}, lSet, { primary, off, updatedAt: settingsUpdatedAt });
+    const settings = Object.assign({}, lSet, { primary, off, order, updatedAt: settingsUpdatedAt });
     const state = Object.assign({}, L, {
       v: 2,
       updatedAt: Math.max(Number(L.updatedAt) || 0, Number(R.updatedAt) || 0, Date.now()),
@@ -873,9 +895,17 @@
   }
 
   // ---------- Semana flexible: cola de sesiones L–D ----------
-  // Función pura. Pendientes = días de ROUTINE (en orden) sin sesión esta semana;
-  // se asignan en orden a las fechas disponibles. Lo que no entra queda en `dropped`.
-  function weekPlan(sessions, today, off) {
+  // Orden elegido para una semana ({ week, ids }) → cola completa y válida; de otra semana se ignora
+  function weekOrder(order, start) {
+    const ids = order && order.week === start && Array.isArray(order.ids) ? order.ids : [];
+    const out = [...new Set(ids.filter(id => Object.prototype.hasOwnProperty.call(DAYS, id)))];
+    for (const d of ROUTINE) if (!out.includes(d.id)) out.push(d.id);
+    return out;
+  }
+  // Función pura. La cola arranca en el orden de ROUTINE (o el elegido esa semana). Si una sesión
+  // se hizo en lugar de la que tocaba, las dos intercambian su lugar: el resto de la semana no se corre.
+  // Las pendientes se asignan en orden a las fechas disponibles. Lo que no entra queda en `dropped`.
+  function weekPlan(sessions, today, off, order) {
     const has = id => Object.prototype.hasOwnProperty.call(DAYS, id);
     const start = weekStart(today);
     const end = addDays(start, 6);
@@ -883,11 +913,19 @@
     const weekSessions = sortSessions(sessions.filter(s => s && has(s.dayId) && s.date >= start && s.date <= end));
     const done = {};       // dayId → fecha de la primera sesión de esa semana
     const doneDates = {};  // fecha → dayIds hechos ese día
+    const queue = weekOrder(order, start);
     for (const s of weekSessions) {
-      if (!Object.prototype.hasOwnProperty.call(done, s.dayId)) done[s.dayId] = s.date;
+      if (!Object.prototype.hasOwnProperty.call(done, s.dayId)) {
+        const expected = queue.find(id => !Object.prototype.hasOwnProperty.call(done, id));
+        if (expected !== s.dayId) {
+          const a = queue.indexOf(expected), b = queue.indexOf(s.dayId);
+          queue[a] = s.dayId; queue[b] = expected;
+        }
+        done[s.dayId] = s.date;
+      }
       (doneDates[s.date] = doneDates[s.date] || []).push(s.dayId);
     }
-    const pending = ROUTINE.map(d => d.id).filter(id => !Object.prototype.hasOwnProperty.call(done, id));
+    const pending = queue.filter(id => !Object.prototype.hasOwnProperty.call(done, id));
     const trainedToday = sessions.some(s => s && s.date === today && has(s.dayId));
     const offSet = new Set(off || []);
     const available = dates.filter(d => d >= today && !(d === today && trainedToday) && !doneDates[d] && !offSet.has(d));
@@ -911,9 +949,17 @@
     });
     const next = pending.find(id => plan[id]) || null;
     return {
-      start, end, days, plan, done, pending, dropped,
+      start, end, days, plan, done, pending, dropped, queue,
       next, nextDate: next ? plan[next] : null, trainedToday,
     };
+  }
+  // Orden de la semana con a y b intercambiados (para settings.order); null si no hay nada que cambiar
+  function swapInWeek(p, a, b) {
+    const ids = (p.queue || []).slice();
+    const i = ids.indexOf(a), j = ids.indexOf(b);
+    if (i < 0 || j < 0 || i === j) return null;
+    ids[i] = b; ids[j] = a;
+    return { week: p.start, ids };
   }
   // true si la sesión (hecha o planificada) de dayId cae en otro día de la semana que su dow original
   function moved(dayId, p) {
@@ -925,9 +971,9 @@
     EQUIP, EXERCISES, EXERCISE_LIST, ROUTINE, DAYS, BLOCK_TO_DAY, REFERENCES,
     todayISO, daysBetween, dowOf, fmtDate, parseNum, parseReps, fmtW, normName, slug,
     exerciseIdByName, equipOf, stepUp, formatSets, sortSessions, performances, lastPerformance,
-    workingSet, recommend, referenceFromEquivalents, emptyRows, newSlotDraft, rowCounts, draftHasWork,
+    workingSet, recommend, referenceFromEquivalents, emptyRows, newSlotDraft, rowCounts, draftHasWork, draftHasInput,
     sessionFromDraft, draftFromSession, slotFor, upsertSession, commitStaleDrafts, estMinutes,
     exName, exTag, buildTxt, buildAllTxt, parseTxt, sessionIdFor, buildBackup, parseBackup, mergeSessions, mergeState, archiveMonths, mergeArchive,
-    addDays, weekStart, weekPlan, moved,
+    addDays, weekStart, weekPlan, swapInWeek, moved,
   };
 });

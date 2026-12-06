@@ -57,6 +57,8 @@ h1 .accent{color:var(--push)}
 .sync-in{width:100%;height:44px;background:var(--steel-800);color:var(--chalk);border:1px solid var(--steel-600);border-radius:10px;padding:0 12px;font-family:ui-monospace,monospace;font-size:.82rem;margin-bottom:8px}
 .banner{margin-top:12px;display:flex;align-items:center;gap:10px;justify-content:space-between;background:color-mix(in srgb,var(--legs) 12%,var(--steel-900));border:1px solid color-mix(in srgb,var(--legs) 45%,transparent);border-radius:10px;padding:9px 12px;font-size:.88rem;color:var(--chalk)}
 .banner .btn{padding:7px 12px;flex:none}
+.banner.err{background:color-mix(in srgb,var(--danger) 14%,var(--steel-900));border-color:color-mix(in srgb,var(--danger) 55%,transparent)}
+.wchg{margin-left:6px;padding:2px 9px;vertical-align:1px}
 
 /* ===== NAV DE DÍAS: DISCOS ===== */
 nav.days{display:flex;gap:6px;justify-content:space-between;align-items:center;padding:16px 0 6px;max-width:400px;margin:0 auto}
@@ -362,7 +364,7 @@ const Store = (() => {
 })();
 
 function defaultState() {
-  return { v: 2, updatedAt: 0, sessions: [], deleted: {}, drafts: {}, custom: {}, settings: { timer: true, primary: {}, lastBackupAt: 0, lastBackupCount: 0, tab: null, off: [], updatedAt: 0 } };
+  return { v: 2, updatedAt: 0, sessions: [], deleted: {}, drafts: {}, custom: {}, settings: { timer: true, primary: {}, lastBackupAt: 0, lastBackupCount: 0, tab: null, off: [], order: null, updatedAt: 0 } };
 }
 function normalize(s) {
   const d = defaultState();
@@ -374,7 +376,7 @@ function normalize(s) {
   s.drafts = {};
   for (const k of Object.keys(rawDrafts)) {
     const dr = rawDrafts[k];
-    if (dr && dr.date && (M.draftHasWork(dr) || dr.reopened)) s.drafts[k] = dr;
+    if (dr && dr.date && (M.draftHasInput(dr) || dr.reopened)) s.drafts[k] = dr;
   }
   s.custom = s.custom && typeof s.custom === 'object' ? s.custom : {};
   s.settings = Object.assign(d.settings, s.settings || {});
@@ -384,6 +386,9 @@ function normalize(s) {
   const minDate = M.weekStart(today);
   const off = Array.isArray(s.settings.off) ? s.settings.off : [];
   s.settings.off = [...new Set(off.filter(x => typeof x === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(x) && x >= minDate))];
+  // Orden elegido con «Cambiar»: weekPlan lo usa solo en su semana (no se borra aquí para no desincronizar)
+  const ord = s.settings.order;
+  s.settings.order = ord && typeof ord.week === 'string' && Array.isArray(ord.ids) ? ord : null;
   return s;
 }
 
@@ -451,13 +456,23 @@ const Sync = (() => {
   function statusShort() {
     if (!isConfigured()) return 'Sin configurar';
     if (busy) return 'Sincronizando…';
-    if (cfg.lastError) return 'Pendiente (sin red)';
+    if (/HTTP 40[13]/.test(cfg.lastError || '')) return 'Token rechazado: pega uno nuevo';
+    if (cfg.lastError) return 'Pendiente (' + cfg.lastError + ')';
     if (cfg.dirty) return 'Pendiente de subir';
     if (cfg.lastSyncAt) {
       const mins = Math.max(0, Math.round((Date.now() - cfg.lastSyncAt) / 60000));
       return mins < 1 ? 'Al día ✓ (ahora)' : mins < 60 ? `Al día ✓ (hace ${mins} min)` : 'Al día ✓';
     }
     return 'Conectado';
+  }
+  // Aviso fijo (no un toast que se va): token vencido/revocado o más de un día sin poder sincronizar
+  function problem() {
+    if (!isConfigured() || !cfg.lastError) return '';
+    const local = 'Lo nuevo queda solo en este dispositivo.';
+    if (/HTTP 40[13]/.test(cfg.lastError)) return 'Sincronización detenida: GitHub rechazó tu token (venció o fue revocado). ' + local;
+    if (/HTTP 404/.test(cfg.lastError)) return 'Sincronización detenida: no se encuentra tu Gist. ' + local;
+    const days = cfg.lastSyncAt ? Math.floor((Date.now() - cfg.lastSyncAt) / 864e5) : 0;
+    return days >= 1 ? `Sin sincronizar hace ${days} ${days === 1 ? 'día' : 'días'} (${cfg.lastError}). ${local}` : '';
   }
   function updateDot() {
     const dot = $('#sync-dot');
@@ -523,7 +538,9 @@ const Sync = (() => {
     }
     try {
       const nowIso = M.todayISO();
-      if (nowIso !== today) today = nowIso;
+      const dateChanged = nowIso !== today;
+      if (dateChanged) today = nowIso;
+      const prevDay = ui.day;
       const prevIds = new Set(state.sessions.map(s => s.id));
       const preCommitted = M.commitStaleDrafts(state, today);
       const gid = await ensureGist();
@@ -552,7 +569,8 @@ const Sync = (() => {
         ui.repeatDay = null;
       }
       Store.save(true, true);
-      render();
+      // Solo se redibuja si llegó algo del otro espacio: así no se cierra el teclado mientras anotas
+      if (localChanged || dateChanged || ui.day !== prevDay) renderKeep();
       // Archivo mensual archivo_AAAA-MM.json: solo agrega sesiones, la sincronización nunca lo lee ni lo borra
       const archiveFiles = {};
       for (const month of M.archiveMonths(state.sessions, cfg.archivedAt)) {
@@ -591,9 +609,10 @@ const Sync = (() => {
     } catch (err) {
       cfg.lastError = (err && err.message) || 'sin conexión';
       saveCfg();
+      renderBanner();
       if (opts.manual || opts.notifyLinked) {
         toast('No se pudo sincronizar (' + cfg.lastError + '). Revisa el código o tu conexión.', 4000);
-      } else if (navigator.onLine && Date.now() - (lastErrToast || 0) > 60000) {
+      } else if (!problem() && navigator.onLine && Date.now() - (lastErrToast || 0) > 60000) {
         // Antes el fallo automático solo cambiaba el punto de estado: ahora se avisa (máx. 1 vez por minuto)
         lastErrToast = Date.now();
         toast('No se sincronizó (' + cfg.lastError + '). Tus datos quedan en este dispositivo.', 4000);
@@ -624,7 +643,8 @@ const Sync = (() => {
       toast('Pega un enlace #sync=..., un código token:gistId o un token ghp_...', 4000);
       return false;
     }
-    cfg = { token: parsed.token, gistId: parsed.gistId || '', lastSyncAt: 0, dirty: true, lastError: '' };
+    // Token nuevo solo: se conserva el Gist de siempre para que todo se fusione con lo anterior
+    cfg = { token: parsed.token, gistId: parsed.gistId || (cfg && cfg.gistId) || '', lastSyncAt: 0, dirty: true, lastError: '' };
     saveCfg();
     return sync({ notifyLinked: true });
   }
@@ -647,6 +667,9 @@ const Sync = (() => {
       <div>Estado: <b>${esc(statusShort())}</b></div>
       <div class="rec-msg">Última sincronización: ${esc(last)} · Gist: <code>${esc((cfg.gistId || '').slice(0, 8))}…</code></div>
     </div>
+    ${/HTTP 40[13]/.test(cfg.lastError || '') ? `<p class="sheet-note">GitHub ya no acepta tu token. Crea uno nuevo y pégalo aquí: se mantiene el mismo Gist y no se pierde nada.</p>
+    <input class="sync-in" id="sync-input" type="text" autocomplete="off" placeholder="Pega aquí el token nuevo (ghp_... o github_pat_...)">
+    <div class="row-btns"><button class="btn primary" style="--bc:var(--force);color:#0d1f14" data-act="sync-connect">Usar token nuevo</button></div>` : ''}
     <p class="sheet-note">Para vincular el <b>Segundo Espacio</b> (o tu PC): copia el enlace mágico, ábrelo en el navegador del otro espacio y quedará conectado para siempre.</p>
     <div class="row-btns">
       <button class="btn primary" style="--bc:var(--force);color:#0d1f14" data-act="sync-now">↻ Sincronizar ahora</button>
@@ -658,7 +681,7 @@ const Sync = (() => {
     </div>
     <div class="row-btns"><button class="btn ghost block" data-act="close-sheet">Cerrar</button></div>`;
   }
-  return { init, isConfigured, statusShort, sync, schedule, expectBackup, flush, connectWithInput, disconnect, renderSyncBox, parseCode, magicUrl, code };
+  return { init, isConfigured, statusShort, problem, sync, schedule, expectBackup, flush, connectWithInput, disconnect, renderSyncBox, parseCode, magicUrl, code };
 })();
 
 // ================= Acceso a datos =================
@@ -706,13 +729,13 @@ const savedSession = (day, p) => {
   const list = M.sortSessions(state.sessions.filter(s => s && s.dayId === day.id && s.date >= p.start && s.date <= p.end));
   return list.length ? list[list.length - 1] : null;
 };
-const draftHasWork = d => M.draftHasWork(d);
+// Estás trabajando en ese día si hay algo escrito (aunque sea solo el peso), reabierto o repitiéndolo
 function hasActiveDraft(day) {
   const d = getDraft(day, false);
-  return !!(d && (d.reopened || ui.repeatDay === day.id || draftHasWork(d)));
+  return !!(d && (d.reopened || ui.repeatDay === day.id || M.draftHasInput(d)));
 }
 // Plan de la semana (cola de sesiones). Se calcula una vez por render() y se pasa a los helpers.
-const plan = () => M.weekPlan(state.sessions, today, state.settings.off);
+const plan = () => M.weekPlan(state.sessions, today, state.settings.off, state.settings.order);
 
 // ================= Render =================
 function render() { const p = plan(); renderTabs(p); renderBanner(); renderWeek(p); renderMain(p); }
@@ -755,8 +778,9 @@ function renderWeek(p) {
     }
     return `<div class="${cellCls}" aria-label="${DOW_LONG[day.dow]} ${Number(day.date.slice(8))}: ${esc(label)}">${inner}</div>`;
   }).join('');
+  const canSwap = p.pending.length > 1;
   const hoy = p.nextDate === today && p.next
-    ? ` · Hoy toca ${esc(DAYS[p.next].name)}${M.moved(p.next, p) ? ' (movida del ' + DOW_LONG[DAYS[p.next].dow] + ')' : ''}`
+    ? ` · Hoy toca ${esc(DAYS[p.next].name)}${M.moved(p.next, p) ? ' (movida del ' + DOW_LONG[DAYS[p.next].dow] + ')' : ''}${canSwap ? '<button class="mini wchg" data-act="day-swap" aria-label="Cambiar la sesión de hoy por otra de la semana">Cambiar</button>' : ''}`
     : p.trainedToday ? ' · Hoy ya entrenaste' : '';
   const doneN = Object.keys(p.done).length;
   const nSes = p.pending.length, nDias = Object.keys(p.plan).length;
@@ -776,9 +800,9 @@ function needsBackup() {
 function renderBanner() {
   const nb = needsBackup();
   $('#menu-dot').hidden = !nb;
-  $('#banner').innerHTML = nb
-    ? `<div class="banner"><span>Tienes ${state.sessions.length - state.settings.lastBackupCount} sesiones sin respaldo.</span><button class="btn" data-act="backup">Respaldar</button></div>`
-    : '';
+  const sp = Sync.problem();
+  $('#banner').innerHTML = (sp ? `<div class="banner err"><span>${esc(sp)}</span><button class="btn" data-act="sync-open">Arreglar</button></div>` : '')
+    + (nb ? `<div class="banner"><span>Tienes ${state.sessions.length - state.settings.lastBackupCount} sesiones sin respaldo.</span><button class="btn" data-act="backup">Respaldar</button></div>` : '');
 }
 
 function renderMain(p) {
@@ -1079,15 +1103,17 @@ async function shareFile(name, text, type) {
 
 // ================= Temporizador de descanso =================
 const T = { end: 0, total: 1, int: 0, hide: 0 };
-function startTimer(sec) {
+function startTimer(sec) { runTimer(Date.now() + sec * 1000, sec); }
+function runTimer(end, total) {
   if (!state.settings.timer) return;
-  T.end = Date.now() + sec * 1000; T.total = sec;
+  T.end = end; T.total = total || 1;
   const el = $('#timer');
   el.hidden = false; el.classList.remove('done');
   document.documentElement.classList.add('has-timer');
   clearInterval(T.int); clearTimeout(T.hide);
   T.int = setInterval(tickTimer, 250);
   tickTimer();
+  saveUi();
 }
 function tickTimer() {
   const left = Math.max(0, Math.ceil((T.end - Date.now()) / 1000));
@@ -1103,8 +1129,63 @@ function tickTimer() {
 }
 function stopTimer() {
   clearInterval(T.int); clearTimeout(T.hide);
+  T.end = 0;
   $('#timer').hidden = true;
   document.documentElement.classList.remove('has-timer');
+  saveUi();
+}
+
+// ================= Volver donde estabas =================
+// Android/Xiaomi cierra la app en segundo plano: se guarda vista, pestaña, posición y descanso para reabrir igual
+const UI_KEY = 'mrp_ui_v1';
+function scrollAnchor() {
+  for (const el of document.querySelectorAll('#main .card[data-slot]')) {
+    const r = el.getBoundingClientRect();
+    if (r.bottom > 0) return { slot: el.dataset.slot, dy: Math.round(r.top) };
+  }
+  return null;
+}
+function restoreScroll(pos) {
+  if (!pos) return;
+  const el = pos.slot && document.querySelector(`#main .card[data-slot="${pos.slot}"]`);
+  if (el) window.scrollTo(0, Math.max(0, el.getBoundingClientRect().top + window.scrollY - pos.dy));
+  else if (pos.y) window.scrollTo(0, pos.y);
+}
+function saveUi() {
+  if (!state) return;
+  const a = ui.view === 'day' ? scrollAnchor() : null;
+  const o = {
+    date: today, at: Date.now(), view: ui.view, day: ui.day, y: Math.round(window.scrollY),
+    slot: a ? a.slot : null, dy: a ? a.dy : 0,
+    timer: T.end ? { end: T.end, total: T.total } : null,
+  };
+  try { localStorage.setItem(UI_KEY, JSON.stringify(o)); } catch (e) { /* sin localStorage */ }
+}
+function loadUi() {
+  try {
+    const o = JSON.parse(localStorage.getItem(UI_KEY) || 'null');
+    return o && o.date === today ? o : null;
+  } catch (e) { return null; }
+}
+// Redibuja sin mover la pantalla ni sacar el foco (y el teclado) del campo donde se escribía
+let quietFocus = false;
+function renderKeep() {
+  const a = document.activeElement;
+  let key = null, sel = null;
+  if (a && a.matches && a.matches('.setrow input[data-f]')) {
+    key = { slot: a.closest('.card').dataset.slot, i: a.closest('.setrow').dataset.i, f: a.dataset.f };
+    try { sel = [a.selectionStart, a.selectionEnd]; } catch (e) { /* sin selección */ }
+  }
+  const pos = ui.view === 'day' ? Object.assign({ y: window.scrollY }, scrollAnchor()) : { y: window.scrollY };
+  render();
+  restoreScroll(pos);
+  if (!key) return;
+  const el = document.querySelector(`#main .card[data-slot="${key.slot}"] .setrow[data-i="${key.i}"] input[data-f="${key.f}"]`);
+  if (!el) return;
+  quietFocus = true;
+  el.focus({ preventScroll: true });
+  quietFocus = false;
+  if (sel) try { el.setSelectionRange(sel[0], sel[1]); } catch (e) { /* sin selección */ }
 }
 // Que la barra fija del temporizador nunca tape la próxima serie
 function keepAboveTimer(el) {
@@ -1143,6 +1224,53 @@ A['toggle-off'] = t => {
   }
   Store.save(true);
   render();
+};
+
+// «Cambiar» junto a «Hoy toca X»: la sesión elegida y la de hoy intercambian el día (solo esta semana)
+A['day-swap'] = () => {
+  const p = plan();
+  if (!p.next || p.nextDate !== today) return;
+  const cur = DAYS[p.next];
+  const when = id => p.plan[id] ? 'programada el ' + DOW_LONG[M.dowOf(p.plan[id])] : 'no entra esta semana';
+  const custom = !!(state.settings.order && state.settings.order.week === p.start);
+  const draftNote = hasActiveDraft(cur)
+    ? `<p class="sheet-note">Ya anotaste series de ${esc(cur.name)} hoy: no se borran (si no las vas a usar, reinicia ese día).</p>` : '';
+  let html = `<div class="sheet-h"><h3>Cambiar la sesión de hoy</h3><p>Hoy toca <b>${esc(cur.name)}</b>. Elige qué hacer en su lugar: las dos intercambian el día y el resto de la semana no se mueve.</p></div>${draftNote}<ul class="opts">`;
+  for (const id of p.pending.filter(x => x !== p.next)) {
+    html += `<li><button class="opt-pick" data-act="day-swap-pick" data-day="${id}"><span class="opt-name">${esc(DAYS[id].name)}</span><small>${esc(DAYS[id].focus)} · ${when(id)}</small></button></li>`;
+  }
+  html += '</ul>';
+  if (custom) html += '<button class="btn block" data-act="day-swap-reset" style="margin-bottom:8px">Volver al orden normal</button>';
+  html += '<p class="sheet-note">Vale solo esta semana: el lunes vuelve el orden normal. Si tocas otra pestaña y la terminas, pasa lo mismo.</p><button class="btn ghost block" data-act="close-sheet">Cerrar</button>';
+  openSheet(html);
+};
+A['day-swap-pick'] = t => {
+  const p = plan();
+  const from = p.next, to = t.dataset.day;
+  const order = from && DAYS[to] ? M.swapInWeek(p, from, to) : null;
+  closeSheet();
+  if (!order) return;
+  state.settings.order = order;
+  state.settings.updatedAt = Date.now();
+  ui.view = 'day'; ui.day = to; ui.repeatDay = null;
+  state.settings.tab = { date: today, day: to };
+  Store.save(true);
+  render();
+  window.scrollTo(0, 0);
+  const d = plan().plan[from];
+  toast(`Hoy: ${DAYS[to].name}. ${DAYS[from].name} ${d ? 'pasa al ' + DOW_LONG[M.dowOf(d)] : 'no entra esta semana'}`, 3500);
+};
+A['day-swap-reset'] = () => {
+  state.settings.order = null;
+  state.settings.updatedAt = Date.now();
+  state.settings.tab = null;
+  ui.view = 'day'; ui.repeatDay = null;
+  ui.day = defaultDay();
+  Store.save(true);
+  closeSheet();
+  render();
+  window.scrollTo(0, 0);
+  toast('Semana con el orden normal');
 };
 
 A.check = t => {
@@ -1566,6 +1694,7 @@ document.addEventListener('input', e => {
   Store.save();
 });
 document.addEventListener('focusin', e => {
+  if (quietFocus) return; // foco devuelto tras redibujar: no seleccionar todo (el próximo dígito lo borraría)
   const inp = e.target;
   if (inp.matches && inp.matches('.setrow input[data-f]')) setTimeout(() => {
     try { inp.select(); } catch (err) { /* sin selección */ }
@@ -1594,15 +1723,17 @@ document.addEventListener('pointerdown', () => {
 
 window.addEventListener('beforeinstallprompt', e => { e.preventDefault(); ui.installEvt = e; });
 document.addEventListener('visibilitychange', () => {
-  if (document.hidden) { Store.flush(); Sync.flush(); }
-  else { checkDate(); Sync.sync({ silent: true }); }
+  if (document.hidden) {
+    Store.flush(); saveUi(); Sync.flush();
+    if (reloadPending) location.reload(); // versión nueva: se aplica mientras no estás mirando
+  } else { checkDate(); Sync.sync({ silent: true }); }
 });
 window.addEventListener('online', () => Sync.sync({ silent: true }));
 window.addEventListener('hashchange', async () => {
   const linked = await Sync.init();
   if (linked) Sync.sync({ notifyLinked: true });
 });
-window.addEventListener('pagehide', () => { Store.flush(); Sync.flush(); });
+window.addEventListener('pagehide', () => { Store.flush(); saveUi(); Sync.flush(); });
 
 function defaultDay() {
   const t = state.settings.tab;
@@ -1627,12 +1758,34 @@ function checkDate() {
   if (c.length) toast('Guardé ' + c.length + ' sesión(es) que habían quedado sin cerrar');
 }
 
+// Versión nueva de la app: recarga ya si no estás usándola; si estás escribiendo o con una hoja abierta, al salir
+let reloadPending = false;
+function applyUpdate() {
+  const a = document.activeElement;
+  const busy = (a && a.matches && a.matches('input, textarea')) || !$('#sheet').hidden || !$('#modal').hidden;
+  if (document.hidden || !busy) { Store.flush(); saveUi(); location.reload(); }
+  else reloadPending = true;
+}
+
 async function boot() {
+  try { history.scrollRestoration = 'manual'; } catch (e) { /* no soportado */ }
   state = normalize(await Store.load());
   const c = M.commitStaleDrafts(state, today);
   ui.day = defaultDay();
+  const prev = loadUi();
+  if (prev) {
+    if (prev.day === 'rest' || DAYS[prev.day]) ui.day = prev.day;
+    if (prev.view === 'history' || prev.view === 'refs') {
+      ui.view = prev.view;
+      if (!(history.state && history.state.mrpView)) history.pushState({ mrpView: true }, '');
+    }
+  }
   const linked = await Sync.init();
   render();
+  if (prev && Date.now() - prev.at < 3 * 3600e3) {
+    restoreScroll(prev);
+    if (prev.timer && Date.now() - prev.timer.end < 120000) runTimer(prev.timer.end, prev.timer.total);
+  }
   if (c.length) { Store.save(true); toast('Guardé ' + c.length + ' sesión(es) que habían quedado sin cerrar', 4000); }
   if (Sync.isConfigured()) Sync.sync({ silent: !linked, notifyLinked: !!linked });
   if ('serviceWorker' in navigator && location.protocol.startsWith('http')) {
@@ -1640,7 +1793,7 @@ async function boot() {
     navigator.serviceWorker.addEventListener('controllerchange', () => {
       if (refreshing) return;
       refreshing = true;
-      location.reload();
+      applyUpdate();
     });
     navigator.serviceWorker.register('sw.js').then(r => { if (r) r.update().catch(() => {}); }).catch(() => {});
   }
