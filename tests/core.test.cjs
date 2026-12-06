@@ -306,11 +306,51 @@ test('ya entrenó hoy → la próxima arranca mañana', () => {
   assert.equal(p.days[2].status, 'done');
 });
 
-test('orden estricto: si hizo Pull el lunes, pendientes = lun, mar, mie, vie en ese orden', () => {
+test('intercambio implícito: si hizo Pull el lunes, Torso toma el jueves y el resto no se mueve', () => {
   const p = M.weekPlan([DS('2026-10-05', 'jue')], '2026-10-05');
-  assert.deepEqual(p.pending, ['lun', 'mar', 'mie', 'vie']);
-  assert.deepEqual(p.plan, { lun: '2026-10-06', mar: '2026-10-07', mie: '2026-10-08', vie: '2026-10-09' });
+  assert.deepEqual(p.pending, ['mar', 'mie', 'lun', 'vie']);
+  assert.deepEqual(p.plan, { mar: '2026-10-06', mie: '2026-10-07', lun: '2026-10-08', vie: '2026-10-09' });
   assert.equal(M.moved('jue', p), true, 'Pull hecho un lunes (dow 1) ≠ jueves (dow 4)');
+  assert.equal(M.moved('mar', p), false, 'Pierna A sigue en martes');
+});
+
+test('intercambio implícito: Push el lunes → Pierna A martes, Torso miércoles', () => {
+  const p = M.weekPlan([DS('2026-10-05', 'mie')], '2026-10-05');
+  assert.deepEqual(p.plan, { mar: '2026-10-06', lun: '2026-10-07', jue: '2026-10-08', vie: '2026-10-09' });
+  assert.equal(p.next, 'mar');
+});
+
+test('faltar un día sigue corriendo la cola (no hay intercambio si hizo la que tocaba)', () => {
+  const p = M.weekPlan([DS('2026-10-06', 'lun')], '2026-10-06');
+  assert.deepEqual(p.plan, { mar: '2026-10-07', mie: '2026-10-08', jue: '2026-10-09', vie: '2026-10-10' });
+});
+
+test('orden elegido para la semana: Pierna B hoy y Torso el viernes', () => {
+  const p0 = M.weekPlan([], '2026-10-05');
+  const order = M.swapInWeek(p0, 'lun', 'vie');
+  assert.deepEqual(order, { week: '2026-10-05', ids: ['vie', 'mar', 'mie', 'jue', 'lun'] });
+  const p = M.weekPlan([], '2026-10-05', [], order);
+  assert.deepEqual(p.plan, { vie: '2026-10-05', mar: '2026-10-06', mie: '2026-10-07', jue: '2026-10-08', lun: '2026-10-09' });
+  assert.equal(p.next, 'vie');
+  assert.equal(p.nextDate, '2026-10-05');
+});
+
+test('orden elegido + sesión hecha: no se intercambia dos veces', () => {
+  const order = { week: '2026-10-05', ids: ['mie', 'mar', 'lun', 'jue', 'vie'] };
+  const p = M.weekPlan([DS('2026-10-05', 'mie')], '2026-10-06', [], order);
+  assert.deepEqual(p.plan, { mar: '2026-10-06', lun: '2026-10-07', jue: '2026-10-08', vie: '2026-10-09' });
+  // Cambiar a mitad de semana parte de la cola actual
+  const order2 = M.swapInWeek(p, 'mar', 'jue');
+  const p2 = M.weekPlan([DS('2026-10-05', 'mie')], '2026-10-06', [], order2);
+  assert.deepEqual(p2.plan, { jue: '2026-10-06', lun: '2026-10-07', mar: '2026-10-08', vie: '2026-10-09' });
+});
+
+test('el orden elegido vale solo esa semana; ids inválidos se completan con la rutina', () => {
+  const vieja = { week: '2026-09-28', ids: ['vie', 'mar', 'mie', 'jue', 'lun'] };
+  assert.equal(M.weekPlan([], '2026-10-05', [], vieja).next, 'lun', 'el lunes vuelve el orden normal');
+  const rara = { week: '2026-10-05', ids: ['mie', 'zzz', 'mie'] };
+  assert.deepEqual(M.weekPlan([], '2026-10-05', [], rara).queue, ['mie', 'lun', 'mar', 'jue', 'vie']);
+  assert.equal(M.swapInWeek(M.weekPlan([], '2026-10-05'), 'lun', 'lun'), null, 'mismo día: nada que cambiar');
 });
 
 test('sesiones de la semana anterior o sin dayId válido no cuentan', () => {
@@ -389,6 +429,37 @@ test('Pierna A: una sesión vieja con peso muerto y talones conserva sus series 
   ] };
   const back = M.sessionFromDraft(day, M.draftFromSession(day, old), 1);
   assert.deepEqual(back.entries.map(e => [e.slotId, e.exId, e.sets.length]), [['mar1', 'leg_press', 1], ['mar2', 'db_rdl', 2], ['mar4', 'smith_calf', 1]]);
+});
+
+test('mergeState: un peso anotado sin reps todavía no se borra al sincronizar', () => {
+  const draft = { date: '2026-12-07', startedAt: 100, updatedAt: 200, slots: {
+    lun2: { active: 'lat_pulldown', byEx: { lat_pulldown: [{ w: '', r: '', done: false }, { w: '45', r: '', done: false, t: 200 }, { w: '', r: '', done: false }] } },
+  } };
+  const local = { v: 2, sessions: [], deleted: {}, drafts: { lun: draft }, custom: {}, settings: { primary: {}, off: [] } };
+  const remote = M.parseBackup(M.buildBackup({ sessions: [], deleted: {}, drafts: {}, custom: {}, settings: {} }));
+  const res = M.mergeState(local, remote);
+  assert.ok(res.state.drafts.lun, 'el borrador con un peso escrito se conserva');
+  assert.equal(res.state.drafts.lun.slots.lun2.byEx.lat_pulldown[1].w, '45');
+  assert.equal(res.localChanged, false, 'nada cambió localmente → no hay que redibujar');
+  assert.equal(M.draftHasInput(draft), true);
+  assert.equal(M.draftHasWork(draft), false, 'pero todavía no es una serie que cuente para guardar sesión');
+  assert.equal(M.draftHasInput({ date: '2026-12-07', slots: { lun2: M.newSlotDraft(M.DAYS.lun.slots[1], 'lat_pulldown') } }), false);
+});
+
+test('mergeState: el orden de la semana viaja en el respaldo y gana el ajuste más nuevo', () => {
+  const order = { week: '2026-10-05', ids: ['vie', 'mar', 'mie', 'jue', 'lun'] };
+  const local = { v: 2, sessions: [], deleted: {}, drafts: {}, custom: {}, settings: { primary: {}, off: [], order: null, updatedAt: 100 } };
+  const remoteState = { v: 2, sessions: [], deleted: {}, drafts: {}, custom: {}, settings: { primary: {}, off: [], order, updatedAt: 200 } };
+  const remote = M.parseBackup(M.buildBackup(remoteState));
+  assert.deepEqual(remote.order, order, 'ida y vuelta por el Gist');
+  const res = M.mergeState(local, remote);
+  assert.deepEqual(res.state.settings.order, order);
+  assert.equal(res.localChanged, true, 'cambió el orden → hay que redibujar');
+  // Al revés: el local más nuevo no se pisa y hay que subirlo
+  const res2 = M.mergeState(remoteState, M.parseBackup(M.buildBackup(Object.assign({}, local, { settings: Object.assign({}, local.settings, { updatedAt: 50 }) }))));
+  assert.deepEqual(res2.state.settings.order, order);
+  assert.equal(res2.remoteChanged, true);
+  assert.equal(M.mergeState(remoteState, remote).localChanged, false, 'mismo orden: nada cambió');
 });
 
 test('mergeState: une Lunes del Espacio Principal con Martes del Segundo Espacio sin cruces', () => {
